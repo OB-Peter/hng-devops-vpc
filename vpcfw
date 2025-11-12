@@ -1,0 +1,486 @@
+#!/bin/bash
+
+# ============================================
+# VPC FIREWALL & SECURITY GROUPS
+# JSON-based policy engine with iptables
+# ============================================
+
+set -e
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+POLICY_DIR="/etc/vpcctl/policies"
+STATE_DIR="/var/lib/vpcctl"
+
+step() {
+    echo ""
+    echo -e "${BLUE}▶ $1${NC}"
+}
+
+success() {
+    echo -e "${GREEN}✓ $1${NC}"
+}
+
+info() {
+    echo -e "${YELLOW}ℹ $1${NC}"
+}
+
+error() {
+    echo -e "${RED}Error: $1${NC}" >&2
+    exit 1
+}
+
+warn() {
+    echo -e "${YELLOW}⚠ $1${NC}"
+}
+
+# ============================================
+# HELPER FUNCTIONS
+# ============================================
+
+get_namespace_from_vpc_subnet() {
+    local vpc_name=$1
+    local subnet_name=$2
+    
+    if [[ -f "$STATE_DIR/vpcs/$vpc_name/subnets/$subnet_name" ]]; then
+        source "$STATE_DIR/vpcs/$vpc_name/subnets/$subnet_name"
+        echo "$NAMESPACE"
+    else
+        error "Subnet '$subnet_name' not found in VPC '$vpc_name'"
+    fi
+}
+
+check_root() {
+    if [[ $EUID -ne 0 ]]; then
+        error "This command must be run as root"
+    fi
+}
+
+init_dirs() {
+    mkdir -p "$POLICY_DIR"
+    mkdir -p "$STATE_DIR/firewall"
+}
+
+# ============================================
+# POLICY VALIDATION & PARSING
+# ============================================
+
+validate_policy() {
+    local policy_file=$1
+    
+    if [[ ! -f "$policy_file" ]]; then
+        error "Policy file '$policy_file' not found"
+    fi
+    
+    # Check if valid JSON
+    if ! jq empty "$policy_file" 2>/dev/null; then
+        error "Invalid JSON in policy file: $policy_file"
+    fi
+    
+    success "Policy file is valid JSON"
+}
+
+parse_policy() {
+    local policy_file=$1
+    
+    # Extract key fields
+    local subnet=$(jq -r '.subnet // empty' "$policy_file")
+    local ingress=$(jq -r '.ingress // []' "$policy_file")
+    local egress=$(jq -r '.egress // []' "$policy_file")
+    
+    if [[ -z "$subnet" ]]; then
+        error "Policy must define 'subnet' field"
+    fi
+    
+    echo "SUBNET=$subnet"
+}
+
+# ============================================
+# FIREWALL RULE APPLICATION
+# ============================================
+
+apply_ingress_rule() {
+    local ns_name=$1
+    local port=$2
+    local protocol=$3
+    local action=$4
+    local source=${5:-"0.0.0.0/0"}
+    
+    # Normalize action
+    [[ "$action" == "allow" ]] && action="ACCEPT" || action="DROP"
+    
+    # Apply rule in namespace
+    sudo ip netns exec "$ns_name" iptables -A INPUT \
+        -p "$protocol" --dport "$port" -s "$source" -j "$action" 2>/dev/null || \
+        warn "Failed to apply ingress rule for port $port"
+}
+
+apply_egress_rule() {
+    local ns_name=$1
+    local port=$2
+    local protocol=$3
+    local action=$4
+    local dest=${5:-"0.0.0.0/0"}
+    
+    # Normalize action
+    [[ "$action" == "allow" ]] && action="ACCEPT" || action="DROP"
+    
+    # Apply rule in namespace
+    sudo ip netns exec "$ns_name" iptables -A OUTPUT \
+        -p "$protocol" --dport "$port" -d "$dest" -j "$action" 2>/dev/null || \
+        warn "Failed to apply egress rule for port $port"
+}
+
+apply_policy_to_namespace() {
+    local ns_name=$1
+    local policy_file=$2
+    
+    info "Applying policy to namespace: $ns_name"
+    
+    # Set default policies
+    sudo ip netns exec "$ns_name" iptables -P INPUT ACCEPT
+    sudo ip netns exec "$ns_name" iptables -P OUTPUT ACCEPT
+    sudo ip netns exec "$ns_name" iptables -P FORWARD ACCEPT
+    
+    # Flush existing rules
+    sudo ip netns exec "$ns_name" iptables -F INPUT
+    sudo ip netns exec "$ns_name" iptables -F OUTPUT
+    
+    # Allow loopback
+    sudo ip netns exec "$ns_name" iptables -A INPUT -i lo -j ACCEPT
+    sudo ip netns exec "$ns_name" iptables -A OUTPUT -o lo -j ACCEPT
+    
+    # Allow established connections
+    sudo ip netns exec "$ns_name" iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+    sudo ip netns exec "$ns_name" iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+    
+    # Apply ingress rules
+    local ingress_count=$(jq '.ingress | length' "$policy_file")
+    if [[ $ingress_count -gt 0 ]]; then
+        info "Applying $ingress_count ingress rules..."
+        
+        for ((i=0; i<ingress_count; i++)); do
+            local port=$(jq -r ".ingress[$i].port" "$policy_file")
+            local protocol=$(jq -r ".ingress[$i].protocol // \"tcp\"" "$policy_file")
+            local action=$(jq -r ".ingress[$i].action // \"deny\"" "$policy_file")
+            local source=$(jq -r ".ingress[$i].source // \"0.0.0.0/0\"" "$policy_file")
+            
+            info "  Ingress: port=$port protocol=$protocol action=$action source=$source"
+            apply_ingress_rule "$ns_name" "$port" "$protocol" "$action" "$source"
+        done
+    fi
+    
+    # Apply egress rules
+    local egress_count=$(jq '.egress | length' "$policy_file")
+    if [[ $egress_count -gt 0 ]]; then
+        info "Applying $egress_count egress rules..."
+        
+        for ((i=0; i<egress_count; i++)); do
+            local port=$(jq -r ".egress[$i].port" "$policy_file")
+            local protocol=$(jq -r ".egress[$i].protocol // \"tcp\"" "$policy_file")
+            local action=$(jq -r ".egress[$i].action // \"deny\"" "$policy_file")
+            local dest=$(jq -r ".egress[$i].dest // \"0.0.0.0/0\"" "$policy_file")
+            
+            info "  Egress: port=$port protocol=$protocol action=$action dest=$dest"
+            apply_egress_rule "$ns_name" "$port" "$protocol" "$action" "$dest"
+        done
+    fi
+    
+    # Default deny policy
+    sudo ip netns exec "$ns_name" iptables -A INPUT -j DROP
+    sudo ip netns exec "$ns_name" iptables -A OUTPUT -j DROP
+    
+    success "Policy applied to $ns_name"
+}
+
+# ============================================
+# POLICY MANAGEMENT
+# ============================================
+
+create_policy() {
+    local policy_name=""
+    local vpc_name=""
+    local subnet_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --name)
+                policy_name=$2
+                shift 2
+                ;;
+            --vpc)
+                vpc_name=$2
+                shift 2
+                ;;
+            --subnet)
+                subnet_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$policy_name" ]] && error "Policy name required (--name)"
+    [[ -z "$vpc_name" ]] && error "VPC name required (--vpc)"
+    [[ -z "$subnet_name" ]] && error "Subnet name required (--subnet)"
+    
+    local ns_name=$(get_namespace_from_vpc_subnet "$vpc_name" "$subnet_name")
+    local policy_file="$POLICY_DIR/${policy_name}.json"
+    
+    info "Creating policy template: $policy_file"
+    
+    # Create template policy
+    cat > "$policy_file" <<EOF
+{
+  "name": "$policy_name",
+  "subnet": "$subnet_name",
+  "vpc": "$vpc_name",
+  "namespace": "$ns_name",
+  "ingress": [
+    {
+      "port": 80,
+      "protocol": "tcp",
+      "action": "allow",
+      "source": "0.0.0.0/0"
+    },
+    {
+      "port": 443,
+      "protocol": "tcp",
+      "action": "allow",
+      "source": "0.0.0.0/0"
+    },
+    {
+      "port": 22,
+      "protocol": "tcp",
+      "action": "deny",
+      "source": "0.0.0.0/0"
+    }
+  ],
+  "egress": [
+    {
+      "port": 53,
+      "protocol": "udp",
+      "action": "allow",
+      "dest": "8.8.8.8"
+    }
+  ]
+}
+EOF
+    
+    success "Policy template created: $policy_file"
+    info "Edit this file to customize rules, then apply with: vpcfw apply --policy $policy_name"
+}
+
+apply_policy() {
+    local policy_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --policy)
+                policy_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$policy_name" ]] && error "Policy name required (--policy)"
+    
+    local policy_file="$POLICY_DIR/${policy_name}.json"
+    
+    validate_policy "$policy_file"
+    
+    local vpc_name=$(jq -r '.vpc' "$policy_file")
+    local subnet_name=$(jq -r '.subnet' "$policy_file")
+    local ns_name=$(get_namespace_from_vpc_subnet "$vpc_name" "$subnet_name")
+    
+    apply_policy_to_namespace "$ns_name" "$policy_file"
+    
+    # Save applied policy state
+    cp "$policy_file" "$STATE_DIR/firewall/${policy_name}.json"
+}
+
+remove_policy() {
+    local policy_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --policy)
+                policy_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$policy_name" ]] && error "Policy name required (--policy)"
+    
+    local policy_file="$POLICY_DIR/${policy_name}.json"
+    
+    if [[ ! -f "$policy_file" ]]; then
+        error "Policy '$policy_name' not found"
+    fi
+    
+    local ns_name=$(jq -r '.namespace' "$policy_file")
+    
+    info "Removing policy from namespace: $ns_name"
+    
+    # Reset to default ACCEPT
+    sudo ip netns exec "$ns_name" iptables -P INPUT ACCEPT
+    sudo ip netns exec "$ns_name" iptables -P OUTPUT ACCEPT
+    sudo ip netns exec "$ns_name" iptables -F INPUT
+    sudo ip netns exec "$ns_name" iptables -F OUTPUT
+    
+    rm -f "$policy_file"
+    rm -f "$STATE_DIR/firewall/${policy_name}.json"
+    
+    success "Policy '$policy_name' removed"
+}
+
+list_policies() {
+    init_dirs
+    
+    echo ""
+    echo "=== Firewall Policies ==="
+    echo ""
+    
+    if [[ -z "$(ls -A $POLICY_DIR 2>/dev/null)" ]]; then
+        info "No policies found"
+        return
+    fi
+    
+    printf "%-20s %-20s %-20s %-20s\n" "NAME" "VPC" "SUBNET" "NAMESPACE"
+    printf "%-20s %-20s %-20s %-20s\n" "----" "---" "------" "---------"
+    
+    for policy_file in "$POLICY_DIR"/*.json; do
+        if [[ -f "$policy_file" ]]; then
+            local name=$(jq -r '.name' "$policy_file")
+            local vpc=$(jq -r '.vpc' "$policy_file")
+            local subnet=$(jq -r '.subnet' "$policy_file")
+            local ns=$(jq -r '.namespace' "$policy_file")
+            
+            printf "%-20s %-20s %-20s %-20s\n" "$name" "$vpc" "$subnet" "$ns"
+        fi
+    done
+    echo ""
+}
+
+show_policy() {
+    local policy_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --policy)
+                policy_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$policy_name" ]] && error "Policy name required (--policy)"
+    
+    local policy_file="$POLICY_DIR/${policy_name}.json"
+    
+    if [[ ! -f "$policy_file" ]]; then
+        error "Policy '$policy_name' not found"
+    fi
+    
+    echo ""
+    echo "=== Policy: $policy_name ==="
+    echo ""
+    jq '.' "$policy_file"
+    echo ""
+}
+
+show_rules() {
+    local vpc_name=""
+    local subnet_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --vpc)
+                vpc_name=$2
+                shift 2
+                ;;
+            --subnet)
+                subnet_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$vpc_name" ]] && error "VPC name required (--vpc)"
+    [[ -z "$subnet_name" ]] && error "Subnet name required (--subnet)"
+    
+    local ns_name=$(get_namespace_from_vpc_subnet "$vpc_name" "$subnet_name")
+    
+    echo ""
+    echo "=== Firewall Rules in $ns_name ==="
+    echo ""
+    echo "--- INPUT Rules ---"
+    sudo ip netns exec "$ns_name" iptables -L INPUT -v -n
+    echo ""
+    echo "--- OUTPUT Rules ---"
+    sudo ip netns exec "$ns_name" iptables -L OUTPUT -v -n
+    echo ""
+}
+
+# ============================================
+# MAIN DISPATCHER
+# ============================================
+
+main() {
+    init_dirs
+    
+    if [[ $# -eq 0 ]]; then
+        error "No command provided. Use: create/apply/remove/list/show/rules"
+    fi
+    
+    local command=$1
+    shift
+    
+    case $command in
+        create)
+            check_root
+            create_policy "$@"
+            ;;
+        apply)
+            check_root
+            apply_policy "$@"
+            ;;
+        remove)
+            check_root
+            remove_policy "$@"
+            ;;
+        list)
+            list_policies "$@"
+            ;;
+        show)
+            show_policy "$@"
+            ;;
+        rules)
+            show_rules "$@"
+            ;;
+        *)
+            error "Unknown command: $command"
+            ;;
+    esac
+}
+
+main "$@"

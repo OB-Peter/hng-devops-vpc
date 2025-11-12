@@ -1,0 +1,874 @@
+#!/bin/bash
+
+# vpcctl - Linux VPC Management Tool
+# A CLI tool to create and manage virtual VPCs using network namespaces
+
+set -e
+
+VERSION="1.0.2"
+STATE_DIR="/var/lib/vpcctl"
+CONFIG_DIR="/etc/vpcctl"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+# ============================================
+# HELPER FUNCTIONS
+# ============================================
+
+error() {
+    echo -e "${RED}Error: $1${NC}" >&2
+    exit 1
+}
+
+success() {
+    echo -e "${GREEN}✓ $1${NC}"
+}
+
+info() {
+    echo -e "${BLUE}ℹ $1${NC}"
+}
+
+warn() {
+    echo -e "${YELLOW}⚠ $1${NC}"
+}
+
+check_root() {
+    if [[ $EUID -ne 0 ]]; then
+        error "This command must be run as root"
+    fi
+}
+
+init_dirs() {
+    mkdir -p "$STATE_DIR/vpcs"
+    mkdir -p "$CONFIG_DIR"
+}
+
+# ============================================
+# VPC STATE MANAGEMENT
+# ============================================
+
+vpc_exists() {
+    local vpc_name=$1
+    [[ -f "$STATE_DIR/vpcs/$vpc_name/config" ]]
+}
+
+save_vpc_config() {
+    local vpc_name=$1
+    local cidr=$2
+    local bridge_name=$3
+    
+    mkdir -p "$STATE_DIR/vpcs/$vpc_name"
+    cat > "$STATE_DIR/vpcs/$vpc_name/config" <<EOF
+VPC_NAME=$vpc_name
+VPC_CIDR=$cidr
+BRIDGE_NAME=$bridge_name
+CREATED=$(date +%s)
+EOF
+}
+
+load_vpc_config() {
+    local vpc_name=$1
+    if ! vpc_exists "$vpc_name"; then
+        error "VPC '$vpc_name' does not exist"
+    fi
+    source "$STATE_DIR/vpcs/$vpc_name/config"
+}
+
+save_subnet_config() {
+    local vpc_name=$1
+    local subnet_name=$2
+    local cidr=$3
+    local subnet_type=$4
+    local ns_name=$5
+    local veth_name=$6
+    local ip_addr=$7
+    
+    mkdir -p "$STATE_DIR/vpcs/$vpc_name/subnets"
+    cat > "$STATE_DIR/vpcs/$vpc_name/subnets/$subnet_name" <<EOF
+SUBNET_NAME=$subnet_name
+SUBNET_CIDR=$cidr
+SUBNET_TYPE=$subnet_type
+NAMESPACE=$ns_name
+VETH_NAME=$veth_name
+VETH_BRIDGE=$veth_name-br
+IP_ADDR=$ip_addr
+CREATED=$(date +%s)
+EOF
+}
+
+subnet_exists() {
+    local vpc_name=$1
+    local subnet_name=$2
+    [[ -f "$STATE_DIR/vpcs/$vpc_name/subnets/$subnet_name" ]]
+}
+
+# ============================================
+# IP ADDRESS CALCULATIONS
+# ============================================
+
+get_gateway_ip() {
+    local cidr=$1
+    local base=$(echo $cidr | cut -d'/' -f1 | cut -d'.' -f1-3)
+    echo "${base}.254"
+}
+
+get_first_usable_ip() {
+    local cidr=$1
+    local base=$(echo $cidr | cut -d'/' -f1 | cut -d'.' -f1-3)
+    echo "${base}.2"
+}
+
+get_base_vpc_ip() {
+    local cidr=$1
+    local base=$(echo $cidr | cut -d'/' -f1 | cut -d'.' -f1-3)
+    echo "${base}.1"
+}
+
+get_subnet_prefix() {
+    echo $1 | cut -d'/' -f2
+}
+
+# ============================================
+# VPC OPERATIONS
+# ============================================
+
+create_vpc() {
+    local vpc_name=""
+    local cidr=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --name)
+                vpc_name=$2
+                shift 2
+                ;;
+            --cidr)
+                cidr=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$vpc_name" ]] && error "VPC name is required (--name)"
+    [[ -z "$cidr" ]] && error "CIDR is required (--cidr)"
+    
+    if vpc_exists "$vpc_name"; then
+        error "VPC '$vpc_name' already exists"
+    fi
+    
+    local bridge_name="vpc-${vpc_name}"
+    
+    info "Creating VPC '$vpc_name' with CIDR $cidr..."
+    
+    ip link add name "$bridge_name" type bridge || error "Failed to create bridge"
+    ip link set "$bridge_name" up || error "Failed to bring bridge up"
+    
+    local base_ip=$(get_base_vpc_ip "$cidr")
+    local prefix=$(get_subnet_prefix "$cidr")
+    ip addr add "${base_ip}/${prefix}" dev "$bridge_name" || error "Failed to assign IP to bridge"
+    
+    sysctl -w net.ipv4.ip_forward=1 > /dev/null
+    
+    setup_bridge_forwarding "$bridge_name" "$cidr"
+    
+    save_vpc_config "$vpc_name" "$cidr" "$bridge_name"
+    
+    success "VPC '$vpc_name' created successfully"
+    info "Bridge: $bridge_name"
+    info "Bridge IP: $base_ip/$prefix"
+    info "CIDR: $cidr"
+}
+
+delete_vpc() {
+    local vpc_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --name)
+                vpc_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$vpc_name" ]] && error "VPC name is required (--name)"
+    
+    if ! vpc_exists "$vpc_name"; then
+        error "VPC '$vpc_name' does not exist"
+    fi
+    
+    load_vpc_config "$vpc_name"
+    
+    info "Deleting VPC '$vpc_name'..."
+    
+    if [[ -d "$STATE_DIR/vpcs/$vpc_name/subnets" ]]; then
+        for subnet_file in "$STATE_DIR/vpcs/$vpc_name/subnets"/*; do
+            if [[ -f "$subnet_file" ]]; then
+                local subnet_name=$(basename "$subnet_file")
+                info "Deleting subnet '$subnet_name'..."
+                delete_subnet --vpc "$vpc_name" --name "$subnet_name"
+            fi
+        done
+    fi
+    
+    remove_bridge_forwarding "$BRIDGE_NAME" "$VPC_CIDR"
+    remove_nat "$VPC_CIDR" "$BRIDGE_NAME"
+    
+    ip link delete "$BRIDGE_NAME" 2>/dev/null || warn "Bridge already deleted"
+    
+    rm -rf "$STATE_DIR/vpcs/$vpc_name"
+    
+    success "VPC '$vpc_name' deleted successfully"
+}
+
+list_vpcs() {
+    init_dirs
+    
+    echo ""
+    echo "=== VPCs ==="
+    echo ""
+    
+    if [[ ! -d "$STATE_DIR/vpcs" ]] || [[ -z "$(ls -A $STATE_DIR/vpcs 2>/dev/null)" ]]; then
+        info "No VPCs found"
+        return
+    fi
+    
+    printf "%-20s %-20s %-20s\n" "NAME" "CIDR" "BRIDGE"
+    printf "%-20s %-20s %-20s\n" "----" "----" "------"
+    
+    for vpc_dir in "$STATE_DIR/vpcs"/*; do
+        if [[ -d "$vpc_dir" ]]; then
+            source "$vpc_dir/config"
+            printf "%-20s %-20s %-20s\n" "$VPC_NAME" "$VPC_CIDR" "$BRIDGE_NAME"
+        fi
+    done
+    echo ""
+}
+
+# ============================================
+# SUBNET OPERATIONS
+# ============================================
+
+create_subnet() {
+    local vpc_name=""
+    local subnet_name=""
+    local cidr=""
+    local subnet_type="private"
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --vpc)
+                vpc_name=$2
+                shift 2
+                ;;
+            --name)
+                subnet_name=$2
+                shift 2
+                ;;
+            --cidr)
+                cidr=$2
+                shift 2
+                ;;
+            --type)
+                subnet_type=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$vpc_name" ]] && error "VPC name is required (--vpc)"
+    [[ -z "$subnet_name" ]] && error "Subnet name is required (--name)"
+    [[ -z "$cidr" ]] && error "CIDR is required (--cidr)"
+    
+    if ! vpc_exists "$vpc_name"; then
+        error "VPC '$vpc_name' does not exist"
+    fi
+    
+    if subnet_exists "$vpc_name" "$subnet_name"; then
+        error "Subnet '$subnet_name' already exists in VPC '$vpc_name'"
+    fi
+    
+    if [[ "$subnet_type" != "public" && "$subnet_type" != "private" ]]; then
+        error "Subnet type must be 'public' or 'private'"
+    fi
+    
+    load_vpc_config "$vpc_name"
+    
+    info "Creating $subnet_type subnet '$subnet_name' in VPC '$vpc_name'..."
+    
+    local ns_name="${vpc_name}-${subnet_name}"
+    local veth_name="veth-${subnet_name}"
+    local veth_bridge="${veth_name}-br"
+    local gateway_ip=$(get_gateway_ip "$cidr")
+    local subnet_ip=$(get_first_usable_ip "$cidr")
+    local subnet_prefix=$(get_subnet_prefix "$cidr")
+    
+    # Add gateway IP to bridge with CORRECT subnet prefix
+    ip addr show dev "$BRIDGE_NAME" | grep -q "$gateway_ip" || \
+        ip addr add "${gateway_ip}/${subnet_prefix}" dev "$BRIDGE_NAME"
+    
+    ip netns add "$ns_name" || error "Failed to create namespace"
+    
+    ip link add "$veth_name" type veth peer name "$veth_bridge" || error "Failed to create veth pair"
+    
+    ip link set "$veth_name" netns "$ns_name" || error "Failed to move veth to namespace"
+    
+    ip link set "$veth_bridge" master "$BRIDGE_NAME" || error "Failed to attach veth to bridge"
+    ip link set "$veth_bridge" up || error "Failed to bring veth bridge end up"
+    
+    ip netns exec "$ns_name" ip link set lo up
+    ip netns exec "$ns_name" ip link set "$veth_name" up
+    ip netns exec "$ns_name" ip addr add "${subnet_ip}/${subnet_prefix}" dev "$veth_name"
+    ip netns exec "$ns_name" ip route add default via "$gateway_ip"
+    
+    if [[ "$subnet_type" == "public" ]]; then
+        setup_nat "$VPC_CIDR" "$BRIDGE_NAME"
+        setup_dns "$ns_name"
+        success "Public subnet '$subnet_name' created with internet access"
+    else
+        success "Private subnet '$subnet_name' created"
+    fi
+    
+    save_subnet_config "$vpc_name" "$subnet_name" "$cidr" "$subnet_type" "$ns_name" "$veth_name" "$subnet_ip"
+    
+    info "Namespace: $ns_name"
+    info "IP Address: $subnet_ip/$subnet_prefix"
+    info "Gateway: $gateway_ip"
+}
+
+delete_subnet() {
+    local vpc_name=""
+    local subnet_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --vpc)
+                vpc_name=$2
+                shift 2
+                ;;
+            --name)
+                subnet_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$vpc_name" ]] && error "VPC name is required (--vpc)"
+    [[ -z "$subnet_name" ]] && error "Subnet name is required (--name)"
+    
+    if ! subnet_exists "$vpc_name" "$subnet_name"; then
+        error "Subnet '$subnet_name' does not exist in VPC '$vpc_name'"
+    fi
+    
+    source "$STATE_DIR/vpcs/$vpc_name/subnets/$subnet_name"
+    load_vpc_config "$vpc_name"
+    
+    info "Deleting subnet '$subnet_name' from VPC '$vpc_name'..."
+    
+    ip netns delete "$NAMESPACE" 2>/dev/null || warn "Namespace already deleted"
+    ip link delete "$VETH_BRIDGE" 2>/dev/null || warn "Bridge veth already deleted"
+    
+    local gateway_ip=$(get_gateway_ip "$SUBNET_CIDR")
+    local subnet_prefix=$(get_subnet_prefix "$SUBNET_CIDR")
+    ip addr del "${gateway_ip}/${subnet_prefix}" dev "$BRIDGE_NAME" 2>/dev/null || true
+    
+    rm -rf "/etc/netns/$NAMESPACE" 2>/dev/null
+    rm -f "$STATE_DIR/vpcs/$vpc_name/subnets/$subnet_name"
+    
+    success "Subnet '$subnet_name' deleted successfully"
+}
+
+list_subnets() {
+    local vpc_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --vpc)
+                vpc_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$vpc_name" ]] && error "VPC name is required (--vpc)"
+    
+    if ! vpc_exists "$vpc_name"; then
+        error "VPC '$vpc_name' does not exist"
+    fi
+    
+    echo ""
+    echo "=== Subnets in VPC '$vpc_name' ==="
+    echo ""
+    
+    if [[ ! -d "$STATE_DIR/vpcs/$vpc_name/subnets" ]] || \
+       [[ -z "$(ls -A $STATE_DIR/vpcs/$vpc_name/subnets 2>/dev/null)" ]]; then
+        info "No subnets found"
+        return
+    fi
+    
+    printf "%-15s %-18s %-10s %-20s %-15s\n" "NAME" "CIDR" "TYPE" "NAMESPACE" "IP"
+    printf "%-15s %-18s %-10s %-20s %-15s\n" "----" "----" "----" "---------" "--"
+    
+    for subnet_file in "$STATE_DIR/vpcs/$vpc_name/subnets"/*; do
+        if [[ -f "$subnet_file" ]]; then
+            source "$subnet_file"
+            printf "%-15s %-18s %-10s %-20s %-15s\n" \
+                "$SUBNET_NAME" "$SUBNET_CIDR" "$SUBNET_TYPE" "$NAMESPACE" "$IP_ADDR"
+        fi
+    done
+    echo ""
+}
+
+# ============================================
+# NAT AND FIREWALL OPERATIONS
+# ============================================
+
+get_internet_interface() {
+    ip route | grep default | awk '{print $5}' | head -n1
+}
+
+setup_bridge_forwarding() {
+    local bridge_name=$1
+    local vpc_cidr=$2
+    
+    info "Setting up bridge forwarding for $bridge_name..."
+    
+    iptables -C FORWARD -i "$bridge_name" -j ACCEPT 2>/dev/null || \
+        iptables -I FORWARD 1 -i "$bridge_name" -j ACCEPT
+    
+    iptables -C FORWARD -o "$bridge_name" -j ACCEPT 2>/dev/null || \
+        iptables -I FORWARD 1 -o "$bridge_name" -j ACCEPT
+    
+    success "Bridge forwarding enabled"
+}
+
+remove_bridge_forwarding() {
+    local bridge_name=$1
+    local vpc_cidr=$2
+    
+    iptables -D FORWARD -i "$bridge_name" -j ACCEPT 2>/dev/null || true
+    iptables -D FORWARD -o "$bridge_name" -j ACCEPT 2>/dev/null || true
+}
+
+setup_nat() {
+    local vpc_cidr=$1
+    local bridge_name=$2
+    local iface=$(get_internet_interface)
+    
+    if [[ -z "$iface" ]]; then
+        warn "No internet interface found, NAT not configured"
+        return
+    fi
+    
+    if iptables -t nat -C POSTROUTING -s "$vpc_cidr" -o "$iface" -j MASQUERADE 2>/dev/null; then
+        info "NAT already configured for $vpc_cidr"
+    else
+        info "Setting up NAT for $vpc_cidr via $iface..."
+        iptables -t nat -A POSTROUTING -s "$vpc_cidr" -o "$iface" -j MASQUERADE
+    fi
+    
+    if ! iptables -C FORWARD -i "$bridge_name" -o "$iface" -j ACCEPT 2>/dev/null; then
+        iptables -A FORWARD -i "$bridge_name" -o "$iface" -j ACCEPT
+    fi
+    
+    if ! iptables -C FORWARD -i "$iface" -o "$bridge_name" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
+        iptables -A FORWARD -i "$iface" -o "$bridge_name" -m state --state RELATED,ESTABLISHED -j ACCEPT
+    fi
+    
+    success "NAT configured successfully"
+}
+
+remove_nat() {
+    local vpc_cidr=$1
+    local bridge_name=$2
+    local iface=$(get_internet_interface)
+    
+    [[ -z "$iface" ]] && return
+    
+    iptables -t nat -D POSTROUTING -s "$vpc_cidr" -o "$iface" -j MASQUERADE 2>/dev/null || true
+    iptables -D FORWARD -i "$bridge_name" -o "$iface" -j ACCEPT 2>/dev/null || true
+    iptables -D FORWARD -i "$iface" -o "$bridge_name" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+}
+
+setup_dns() {
+    local ns_name=$1
+    
+    mkdir -p "/etc/netns/$ns_name"
+    cat > "/etc/netns/$ns_name/resolv.conf" <<EOF
+nameserver 8.8.8.8
+nameserver 8.8.4.4
+EOF
+}
+
+# ============================================
+# VPC PEERING OPERATIONS
+# ============================================
+
+create_peering() {
+    local vpc1_name=""
+    local vpc2_name=""
+    local peering_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --vpc1)
+                vpc1_name=$2
+                shift 2
+                ;;
+            --vpc2)
+                vpc2_name=$2
+                shift 2
+                ;;
+            --name)
+                peering_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$vpc1_name" ]] && error "VPC1 name is required (--vpc1)"
+    [[ -z "$vpc2_name" ]] && error "VPC2 name is required (--vpc2)"
+    [[ -z "$peering_name" ]] && error "Peering name is required (--name)"
+    
+    if ! vpc_exists "$vpc1_name"; then
+        error "VPC '$vpc1_name' does not exist"
+    fi
+    
+    if ! vpc_exists "$vpc2_name"; then
+        error "VPC '$vpc2_name' does not exist"
+    fi
+    
+    load_vpc_config "$vpc1_name"
+    local vpc1_bridge=$BRIDGE_NAME
+    local vpc1_cidr=$VPC_CIDR
+    local vpc1_base_ip=$(get_base_vpc_ip "$vpc1_cidr")
+    
+    load_vpc_config "$vpc2_name"
+    local vpc2_bridge=$BRIDGE_NAME
+    local vpc2_cidr=$VPC_CIDR
+    local vpc2_base_ip=$(get_base_vpc_ip "$vpc2_cidr")
+    
+    info "Creating peering connection between '$vpc1_name' and '$vpc2_name'..."
+    
+    # Create veth peering pair (keep names short - max 15 chars)
+    local veth1="vpeer${vpc1_name:0:4}"
+    local veth2="vpeer${vpc2_name:0:4}"
+    
+    ip link add "$veth1" type veth peer name "$veth2" || error "Failed to create veth pair"
+    
+    # Attach to bridges
+    ip link set "$veth1" master "$vpc1_bridge" || error "Failed to attach veth1 to $vpc1_bridge"
+    ip link set "$veth1" up || error "Failed to bring up $veth1"
+    
+    ip link set "$veth2" master "$vpc2_bridge" || error "Failed to attach veth2 to $vpc2_bridge"
+    ip link set "$veth2" up || error "Failed to bring up $veth2"
+    
+    info "Veth pair created and attached to bridges"
+    
+    # Add static routes (check if they exist first)
+    if ! ip route show | grep -q "$vpc2_cidr"; then
+        ip route add "$vpc2_cidr" via "${vpc1_base_ip}" dev "$vpc1_bridge" || error "Failed to add route to $vpc1_bridge"
+    else
+        info "Route for $vpc2_cidr already exists"
+    fi
+    
+    if ! ip route show | grep -q "$vpc1_cidr"; then
+        ip route add "$vpc1_cidr" via "${vpc2_base_ip}" dev "$vpc2_bridge" || error "Failed to add route to $vpc2_bridge"
+    else
+        info "Route for $vpc1_cidr already exists"
+    fi
+    
+    info "Static routes added"
+    
+    # Add iptables forwarding rules
+    iptables -A FORWARD -s "$vpc1_cidr" -d "$vpc2_cidr" -j ACCEPT || error "Failed to add forward rule 1"
+    iptables -A FORWARD -s "$vpc2_cidr" -d "$vpc1_cidr" -j ACCEPT || error "Failed to add forward rule 2"
+    
+    info "Firewall rules added"
+    
+    # Save peering config
+    mkdir -p "$STATE_DIR/peerings"
+    cat > "$STATE_DIR/peerings/$peering_name" <<EOF
+PEERING_NAME=$peering_name
+VPC1=$vpc1_name
+VPC2=$vpc2_name
+VPC1_BRIDGE=$vpc1_bridge
+VPC2_BRIDGE=$vpc2_bridge
+VPC1_CIDR=$vpc1_cidr
+VPC2_CIDR=$vpc2_cidr
+VETH1=$veth1
+VETH2=$veth2
+CREATED=$(date +%s)
+EOF
+    
+    success "Peering connection '$peering_name' established!"
+    info "Connected: $vpc1_name ($vpc1_cidr) ↔ $vpc2_name ($vpc2_cidr)"
+}
+
+delete_peering() {
+    local peering_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --name)
+                peering_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$peering_name" ]] && error "Peering name is required (--name)"
+    
+    if [[ ! -f "$STATE_DIR/peerings/$peering_name" ]]; then
+        error "Peering '$peering_name' does not exist"
+    fi
+    
+    source "$STATE_DIR/peerings/$peering_name"
+    
+    info "Deleting peering connection '$peering_name'..."
+    
+    # Remove iptables rules
+    iptables -D FORWARD -s "$VPC1_CIDR" -d "$VPC2_CIDR" -j ACCEPT 2>/dev/null || true
+    iptables -D FORWARD -s "$VPC2_CIDR" -d "$VPC1_CIDR" -j ACCEPT 2>/dev/null || true
+    
+    # Remove routes
+    ip route del "$VPC2_CIDR" via $(get_base_vpc_ip "$VPC1_CIDR") dev "$VPC1_BRIDGE" 2>/dev/null || true
+    ip route del "$VPC1_CIDR" via $(get_base_vpc_ip "$VPC2_CIDR") dev "$VPC2_BRIDGE" 2>/dev/null || true
+    
+    # Remove veth interfaces
+    ip link delete "$VETH1" 2>/dev/null || warn "Veth1 already deleted"
+    
+    # Remove peering config
+    rm -f "$STATE_DIR/peerings/$peering_name"
+    
+    success "Peering '$peering_name' deleted successfully"
+}
+
+list_peerings() {
+    init_dirs
+    
+    echo ""
+    echo "=== VPC Peerings ==="
+    echo ""
+    
+    if [[ ! -d "$STATE_DIR/peerings" ]] || [[ -z "$(ls -A $STATE_DIR/peerings 2>/dev/null)" ]]; then
+        info "No peerings found"
+        return
+    fi
+    
+    printf "%-20s %-20s %-20s\n" "NAME" "VPC1" "VPC2"
+    printf "%-20s %-20s %-20s\n" "----" "----" "----"
+    
+    for peering_file in "$STATE_DIR/peerings"/*; do
+        if [[ -f "$peering_file" ]]; then
+            source "$peering_file"
+            printf "%-20s %-20s %-20s\n" "$PEERING_NAME" "$VPC1" "$VPC2"
+        fi
+    done
+    echo ""
+}
+
+# ============================================
+# UTILITY COMMANDS
+# ============================================
+
+exec_command() {
+    local vpc_name=""
+    local subnet_name=""
+    local cmd=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --vpc)
+                vpc_name=$2
+                shift 2
+                ;;
+            --subnet)
+                subnet_name=$2
+                shift 2
+                ;;
+            --cmd)
+                cmd=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$vpc_name" ]] && error "VPC name is required (--vpc)"
+    [[ -z "$subnet_name" ]] && error "Subnet name is required (--subnet)"
+    [[ -z "$cmd" ]] && error "Command is required (--cmd)"
+    
+    if ! subnet_exists "$vpc_name" "$subnet_name"; then
+        error "Subnet '$subnet_name' does not exist in VPC '$vpc_name'"
+    fi
+    
+    source "$STATE_DIR/vpcs/$vpc_name/subnets/$subnet_name"
+    
+    ip netns exec "$NAMESPACE" $cmd
+}
+
+show_info() {
+    local vpc_name=""
+    
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --vpc)
+                vpc_name=$2
+                shift 2
+                ;;
+            *)
+                error "Unknown option: $1"
+                ;;
+        esac
+    done
+    
+    [[ -z "$vpc_name" ]] && error "VPC name is required (--vpc)"
+    
+    if ! vpc_exists "$vpc_name"; then
+        error "VPC '$vpc_name' does not exist"
+    fi
+    
+    load_vpc_config "$vpc_name"
+    
+    echo ""
+    echo "=== VPC Information ==="
+    echo "Name: $VPC_NAME"
+    echo "CIDR: $VPC_CIDR"
+    echo "Bridge: $BRIDGE_NAME"
+    echo "Created: $(date -d @$CREATED)"
+    echo ""
+    
+    echo "=== Bridge Configuration ==="
+    ip addr show "$BRIDGE_NAME" | grep "inet " | awk '{print $2}'
+    echo ""
+    
+    list_subnets --vpc "$vpc_name"
+}
+
+# ============================================
+# MAIN COMMAND DISPATCHER
+# ============================================
+
+main() {
+    init_dirs
+    
+    if [[ $# -eq 0 ]]; then
+        error "No command provided. Use: create/delete/list/exec/show/version"
+    fi
+    
+    local command=$1
+    shift
+    
+    case $command in
+        create)
+            check_root
+            local subcommand=$1
+            shift
+            case $subcommand in
+                vpc)
+                    create_vpc "$@"
+                    ;;
+                subnet)
+                    create_subnet "$@"
+                    ;;
+                *)
+                    error "Unknown create subcommand: $subcommand"
+                    ;;
+            esac
+            ;;
+        delete)
+            check_root
+            local subcommand=$1
+            shift
+            case $subcommand in
+                vpc)
+                    delete_vpc "$@"
+                    ;;
+                subnet)
+                    delete_subnet "$@"
+                    ;;
+                *)
+                    error "Unknown delete subcommand: $subcommand"
+                    ;;
+            esac
+            ;;
+        list)
+            local subcommand=$1
+            shift
+            case $subcommand in
+                vpcs)
+                    list_vpcs "$@"
+                    ;;
+                subnets)
+                    list_subnets "$@"
+                    ;;
+                peerings)
+                    list_peerings "$@"
+                    ;;
+                *)
+                    error "Unknown list subcommand: $subcommand"
+                    ;;
+            esac
+            ;;
+        peer)
+            check_root
+            local subcommand=$1
+            shift
+            case $subcommand in
+                create)
+                    create_peering "$@"
+                    ;;
+                delete)
+                    delete_peering "$@"
+                    ;;
+                *)
+                    error "Unknown peer subcommand: $subcommand"
+                    ;;
+            esac
+            ;;
+        exec)
+            check_root
+            exec_command "$@"
+            ;;
+        show)
+            show_info "$@"
+            ;;
+        version)
+            echo "vpcctl version $VERSION"
+            ;;
+        *)
+            error "Unknown command: $command"
+            ;;
+    esac
+}
+
+main "$@"
